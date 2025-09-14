@@ -36,61 +36,122 @@ class ReturnType(str, Enum):
 def health_check():
     return {"status": "ok", "message": "SAM segmentation service running"}
 
+# @app.post("/segment")
+# async def segment(file: UploadFile = File(..., description="Image file to segment"),return_type: str = Form(ReturnType.MASK, description="Type of result to return")):
+#     try:
+#         file_id = str(uuid.uuid4())
+#         input_path = os.path.join(UPLOAD_DIR, f"{file_id}.png")
+#         mask_path = os.path.join(RESULT_DIR, f"{file_id}_mask.png")
+#         cutout_path = os.path.join(RESULT_DIR, f"{file_id}_cutout.png")
+
+#         with open(input_path, "wb") as f:
+#             f.write(await file.read())
+
+#         segment_image(input_path, mask_path)
+
+#         mask_img = Image.open(mask_path).convert("L")  # grayscale
+#         mask_np = np.array(mask_img) > 128            # boolean mask
+
+#         if return_type == "cutout":
+#             # Open original image
+#             image = Image.open(input_path).convert("RGBA")
+
+#             # Convert mask to RGBA
+#             mask_rgba = Image.fromarray((mask_np * 255).astype(np.uint8), mode="L")
+
+#             # Apply mask → transparent background
+#             result = Image.new("RGBA", image.size, (0, 0, 0, 0))
+#             result.paste(image, (0, 0), mask_rgba)
+
+#             # Save cutout
+#             result.save(cutout_path, format="PNG")
+
+#             # Convert to base64
+#             buf = io.BytesIO()
+#             result.save(buf, format="PNG")
+#             buf.seek(0)
+#             cutout_base64 = base64.b64encode(buf.read()).decode("utf-8")
+
+#             return {
+#                 "file_id": file_id,
+#                 "cutout_file_url": f"/results/{file_id}_cutout.png",
+#                 "cutout_base64": cutout_base64[:100] + "..."
+#             }
+
+#         else:  # return raw mask
+#             with open(mask_path, "rb") as mask_file:
+#                 mask_base64 = base64.b64encode(mask_file.read()).decode("utf-8")
+
+#             return {
+#                 "file_id": file_id,
+#                 "mask_file_url": f"/results/{file_id}_mask.png",
+#                 "message": "Mask generated successfully"
+#             }
+
+#     except Exception as e:
+#         return JSONResponse(content={"error": str(e)}, status_code=500)
+
 @app.post("/segment")
-async def segment(file: UploadFile = File(..., description="Image file to segment"),return_type: str = Form(ReturnType.MASK, description="Type of result to return")):
+async def segment(
+    file: UploadFile = File(...),
+    return_type: str = Form("mask")  # "mask" or "cutout"
+):
     try:
         file_id = str(uuid.uuid4())
         input_path = os.path.join(UPLOAD_DIR, f"{file_id}.png")
-        mask_path = os.path.join(RESULT_DIR, f"{file_id}_mask.png")
-        cutout_path = os.path.join(RESULT_DIR, f"{file_id}_cutout.png")
 
         with open(input_path, "wb") as f:
             f.write(await file.read())
 
-        segment_image(input_path, mask_path)
+        # Run segmentation → generate multiple masks
+        masks = segment_image_multi(input_path)
 
-        mask_img = Image.open(mask_path).convert("L")  # grayscale
-        mask_np = np.array(mask_img) > 128            # boolean mask
+        objects = []
 
-        if return_type == "cutout":
-            # Open original image
-            image = Image.open(input_path).convert("RGBA")
+        for idx, mask in enumerate(masks):
+            mask_array = mask["segmentation"]
+            mask_filename = f"{file_id}_obj{idx}_mask.png"
+            cutout_filename = f"{file_id}_obj{idx}_cutout.png"
+            mask_path = os.path.join(RESULT_DIR, mask_filename)
+            cutout_path = os.path.join(RESULT_DIR, cutout_filename)
 
-            # Convert mask to RGBA
-            mask_rgba = Image.fromarray((mask_np * 255).astype(np.uint8), mode="L")
+            # Save mask image
+            mask_img = Image.fromarray((mask_array.astype(np.uint8)*255))
+            mask_img.save(mask_path)
 
-            # Apply mask → transparent background
-            result = Image.new("RGBA", image.size, (0, 0, 0, 0))
-            result.paste(image, (0, 0), mask_rgba)
+            if return_type == "cutout":
+                # Apply mask to original image
+                image = Image.open(input_path).convert("RGBA")
+                mask_rgba = Image.fromarray((mask_array.astype(np.uint8) * 255), mode="L")
 
-            # Save cutout
-            result.save(cutout_path, format="PNG")
+                result = Image.new("RGBA", image.size, (0, 0, 0, 0))
+                result.paste(image, (0, 0), mask_rgba)
+                result.save(cutout_path, format="PNG")
 
-            # Convert to base64
-            buf = io.BytesIO()
-            result.save(buf, format="PNG")
-            buf.seek(0)
-            cutout_base64 = base64.b64encode(buf.read()).decode("utf-8")
+                # Convert to base64 (short preview)
+                buf = io.BytesIO()
+                result.save(buf, format="PNG")
+                buf.seek(0)
+                cutout_base64 = base64.b64encode(buf.read()).decode("utf-8")
 
-            return {
-                "file_id": file_id,
-                "cutout_file_url": f"/results/{file_id}_cutout.png",
-                "cutout_base64": cutout_base64[:100] + "..."
-            }
+                objects.append({
+                    "object_id": idx,
+                    "mask_file_url": f"/results/{mask_filename}",
+                    "cutout_file_url": f"/results/{cutout_filename}",
+                })
+            else:
+                with open(mask_path, "rb") as mask_file:
+                    mask_base64 = base64.b64encode(mask_file.read()).decode("utf-8")
 
-        else:  # return raw mask
-            with open(mask_path, "rb") as mask_file:
-                mask_base64 = base64.b64encode(mask_file.read()).decode("utf-8")
+                objects.append({
+                    "object_id": idx,
+                    "mask_file_url": f"/results/{mask_filename}"
+                })
 
-            return {
-                "file_id": file_id,
-                "mask_file_url": f"/results/{file_id}_mask.png",
-                "message": "Mask generated successfully"
-            }
+        return {"file_id": file_id, "objects": objects}
 
     except Exception as e:
         return JSONResponse(content={"error": str(e)}, status_code=500)
-
 
 from fastapi.staticfiles import StaticFiles
 app.mount("/results", StaticFiles(directory="results"), name="results")

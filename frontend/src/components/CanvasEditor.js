@@ -1,8 +1,10 @@
-// components/CanvasEditor.js
 import dynamic from "next/dynamic";
 import useImage from "use-image";
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import api from "../hooks/useAxios";
+import TextControls from "./TextControls";
+import SegmentedObject from "./SegmentedObject";
+import ObjectControls from "./ObjectControls";
 
 // Konva dynamic imports
 const Stage = dynamic(() => import("react-konva").then((mod) => mod.Stage), { ssr: false });
@@ -10,82 +12,91 @@ const Layer = dynamic(() => import("react-konva").then((mod) => mod.Layer), { ss
 const KonvaImage = dynamic(() => import("react-konva").then((mod) => mod.Image), { ssr: false });
 const Text = dynamic(() => import("react-konva").then((mod) => mod.Text), { ssr: false });
 
-// Sub-component for each segmented object
-function SegmentedObject({ obj }) {
-    const [maskImg] = useImage(obj.cutout_file_url || obj.mask_file_url);
-    if (obj.hidden) return null;
-    return <KonvaImage image={maskImg} draggable />;
-}
-
-// Side panel controls
-function ObjectControls({ objects, setObjects, insertText }) {
-    const moveObject = (index, direction) => {
-        if (index + direction < 0 || index + direction >= objects.length) return;
-        const newObjects = [...objects];
-        const [removed] = newObjects.splice(index, 1);
-        newObjects.splice(index + direction, 0, removed);
-        setObjects(newObjects);
-    };
-
-    const bringToTop = (index) => {
-        const newObjects = [...objects];
-        const [removed] = newObjects.splice(index, 1);
-        newObjects.push(removed);
-        setObjects(newObjects);
-    };
-
-    const sendToBottom = (index) => {
-        const newObjects = [...objects];
-        const [removed] = newObjects.splice(index, 1);
-        newObjects.unshift(removed);
-        setObjects(newObjects);
-    };
-
-    return (
-        <div className="side-panel">
-            <h3>Objects</h3>
-            {objects.map((obj, i) => (
-                <div key={obj.object_id || obj.id || `text-${i}`} style={{ marginBottom: "8px" }}>
-                    <span>{obj.type === "text" ? `Text` : `Obj ${obj.object_id}`}</span>
-                    <button onClick={() => moveObject(i, -1)}>↑</button>
-                    <button onClick={() => moveObject(i, 1)}>↓</button>
-                    <button onClick={() => bringToTop(i)}>Top</button>
-                    <button onClick={() => sendToBottom(i)}>Bottom</button>
-                    {obj.type !== "text" && (
-                        <button onClick={() => insertText(i)}>Insert Text Below</button>
-                    )}
-                </div>
-            ))}
-        </div>
-    );
-}
 
 export default function CanvasEditor({ file }) {
     const [backgroundUrl, setBackgroundUrl] = useState(null);
     const [objects, setObjects] = useState([]);
-    const [textProps, setTextProps] = useState({
-        text: "Hello World",
-        x: 50,
-        y: 50,
-        fontSize: 40,
-    });
-
+    const [selectedId, setSelectedId] = useState(null);
     const [backgroundImage] = useImage(backgroundUrl);
 
-    // Insert text relative to an object
-    const insertText = (index) => {
-        const newObjects = [...objects];
+    const stageRef = useRef(null);
+    const containerRef = useRef(null);
+    const [bgDimensions, setBgDimensions] = useState({ width: 0, height: 0 });
+    const [stageSize, setStageSize] = useState({ width: 400, height: 400 });
+
+    // Memoize selectedObject to prevent unnecessary re-renders
+    const selectedObject = React.useMemo(() =>
+        objects.find((o) => o.id === selectedId),
+        [objects, selectedId]
+    );
+
+    // Use useCallback to prevent function recreation on every render
+    const handleUpdateObject = useCallback((updated) => {
+        setObjects(prevObjects =>
+            prevObjects.map((o) =>
+                o.id === updated.id ? { ...o, ...updated } : o
+            )
+        );
+    }, []);
+
+    // Generate unique ID with better uniqueness
+    const generateUniqueId = () => `text-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+
+    const insertText = useCallback((index) => {
+        const uniqueId = generateUniqueId();
         const newText = {
-            id: `text-${Date.now()}`, // stable unique key
+            id: uniqueId,
             type: "text",
             text: "New Text",
             x: 100,
             y: 100,
             fontSize: 30,
+            fill: "#ffffff",
+            stroke: "#000000",
+            strokeWidth: 2,
+            shadowBlur: 5,
+            fontFamily: "Arial",
         };
-        newObjects.splice(index + 1, 0, newText);
-        setObjects(newObjects);
-    };
+
+        setObjects(prevObjects => {
+            const newObjects = [...prevObjects];
+            newObjects.splice(index + 1, 0, newText);
+            return newObjects;
+        });
+
+        // Auto-select the new text
+        setSelectedId(uniqueId);
+    }, []);
+
+    // Handle text selection with better state management
+    const handleTextSelect = useCallback((textId) => {
+        setSelectedId(prevSelected => prevSelected === textId ? null : textId);
+    }, []);
+
+    // Handle text drag end with debouncing to prevent rapid updates
+    const handleTextDragEnd = useCallback((textObj, e) => {
+        const updatedObj = {
+            ...textObj,
+            x: e.target.x(),
+            y: e.target.y()
+        };
+        handleUpdateObject(updatedObj);
+    }, [handleUpdateObject]);
+
+    // Handle stage resize
+    useEffect(() => {
+        const resize = () => {
+            if (containerRef.current) {
+                setStageSize({
+                    width: containerRef.current.offsetWidth,
+                    height: containerRef.current.offsetHeight,
+                });
+            }
+        };
+        resize();
+        window.addEventListener("resize", resize);
+        return () => window.removeEventListener("resize", resize);
+    }, []);
 
     useEffect(() => {
         if (!file) return;
@@ -110,6 +121,8 @@ export default function CanvasEditor({ file }) {
 
                 setBackgroundUrl(URL.createObjectURL(file));
                 setObjects(fixedObjects);
+                // Clear any previous selection
+                setSelectedId(null);
             } catch (err) {
                 console.error("Segmentation failed:", err);
             }
@@ -122,58 +135,110 @@ export default function CanvasEditor({ file }) {
         };
     }, [file]);
 
+    useEffect(() => {
+        if (backgroundImage && stageSize.width && stageSize.height) {
+            const imgRatio = backgroundImage.width / backgroundImage.height;
+            const stageRatio = stageSize.width / stageSize.height;
+
+            let newWidth, newHeight;
+
+            if (imgRatio > stageRatio) {
+                // image is wider → fit to width
+                newWidth = stageSize.width;
+                newHeight = stageSize.width / imgRatio;
+            } else {
+                // image is taller → fit to height
+                newHeight = stageSize.height;
+                newWidth = stageSize.height * imgRatio;
+            }
+
+            setBgDimensions({
+                width: newWidth,
+                height: newHeight,
+                x: (stageSize.width - newWidth) / 2,
+                y: (stageSize.height - newHeight) / 2,
+            });
+        }
+    }, [backgroundImage, stageSize]);
+
     return (
-        <div style={{ display: "flex" }}>
-            {/* Side Panel */}
-            <ObjectControls objects={objects} setObjects={setObjects} insertText={insertText} />
+        <div className="flex w-full h-[85vh] gap-4 p-4 bg-gray-100">
+            {/* Left Panel */}
+            <ObjectControls
+                objects={objects}
+                setObjects={setObjects}
+                insertText={insertText}
+            />
 
-            {/* Canvas */}
-            <div style={{ flex: 1 }}>
-                <Stage width={800} height={600}>
-                    {/* Background */}
-                    <Layer>
-                        {backgroundImage && <KonvaImage image={backgroundImage} />}
-                    </Layer>
+            {/* Center Stage */}
+            <div className="flex-[2] flex flex-col items-center justify-center">
+                <div className="w-full max-w-5xl h-full flex flex-col bg-white rounded-2xl shadow-lg overflow-hidden">
+                    {/* Header */}
+                    <div className="flex items-center justify-between p-3 border-b bg-gray-50">
+                        <h2 className="text-sm font-semibold text-gray-700">Canvas</h2>
+                        <button className="px-3 py-1.5 text-sm rounded-lg bg-blue-600 text-white hover:bg-blue-700 transition">
+                            Upload Another Image
+                        </button>
+                    </div>
 
-                    {/* Draggable Text Example */}
-                    <Layer>
-                        <Text
-                            {...textProps}
-                            draggable
-                            fill="white"
-                            stroke="black"
-                            strokeWidth={2}
-                            shadowBlur={5}
-                            onDragEnd={(e) =>
-                                setTextProps({
-                                    ...textProps,
-                                    x: e.target.x(),
-                                    y: e.target.y(),
-                                })
-                            }
-                        />
-                    </Layer>
+                    {/* Canvas */}
+                    <div ref={containerRef} className="flex-1 flex items-center justify-center bg-gray-50">
+                        <Stage
+                            ref={stageRef}
+                            width={stageSize.width}
+                            height={stageSize.height}
+                            onMouseDown={(e) => {
+                                // Deselect when clicking on empty space
+                                if (e.target === e.target.getStage()) {
+                                    setSelectedId(null);
+                                }
+                            }}
+                        >
+                            <Layer>
+                                {backgroundImage && (
+                                    <KonvaImage
+                                        image={backgroundImage}
+                                        {...bgDimensions}
+                                    />
+                                )}
+                            </Layer>
+                            <Layer>
+                                {objects.map((obj, i) =>
+                                    obj.type === "text" ? (
+                                        <Text
+                                            key={obj.id}
+                                            {...obj}
+                                            draggable
+                                            onClick={() => handleTextSelect(obj.id)}
+                                            onTap={() => handleTextSelect(obj.id)}
+                                            onDragEnd={(e) => handleTextDragEnd(obj, e)}
+                                            // Add visual feedback for selection
+                                            stroke={selectedId === obj.id ? "#007bff" : obj.stroke}
+                                            strokeWidth={selectedId === obj.id ? (obj.strokeWidth || 2) + 1 : obj.strokeWidth}
+                                        />
+                                    ) : (
+                                        <SegmentedObject
+                                            key={obj.object_id || obj.id || i}
+                                            obj={obj}
+                                            bgDimensions={bgDimensions}
+                                        />
+                                    )
+                                )}
+                            </Layer>
+                        </Stage>
+                    </div>
+                </div>
+            </div>
 
-                    {/* Segmented Objects */}
-                    <Layer>
-                        {objects.map((obj, i) =>
-                            obj.type === "text" ? (
-                                <Text
-                                    key={obj.id}
-                                    {...obj}
-                                    draggable
-                                    onDragEnd={(e) => {
-                                        const updated = [...objects];
-                                        updated[i] = { ...obj, x: e.target.x(), y: e.target.y() };
-                                        setObjects(updated);
-                                    }}
-                                />
-                            ) : (
-                                <SegmentedObject key={obj.object_id} obj={obj} />
-                            )
-                        )}
-                    </Layer>
-                </Stage>
+            {/* Right Panel */}
+            <div className="w-1/5">
+                <div className="h-full bg-white rounded-2xl shadow-lg overflow-hidden">
+                    <TextControls
+                        selected={selectedObject}
+                        onChange={handleUpdateObject}
+                        key={selectedObject?.id}
+                    />
+                </div>
             </div>
         </div>
     );

@@ -1,4 +1,7 @@
 node_modules/
 __pycache__/
 python-segmantation/models/
+results/
+uploads
 sam_env/
+testImages
