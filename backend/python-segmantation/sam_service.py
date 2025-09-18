@@ -49,11 +49,28 @@ def segment_image(input_path: str, output_path: str):
     return output_path
 
 
-def segment_image_multi(input_path: str):
-    """Run segmentation on an image and save mask overlay"""
+def segment_image_multi(input_path: str, min_area_ratio: float = 0.045):
+    """
+    Run segmentation on an image and return masks for large objects only.
+    min_area_ratio = percentage of image area to consider as minimum object size.
+    """
+    import cv2
+
     image = cv2.imread(input_path)
     image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
+    # Calculate dynamic min_area
+    h, w = image.shape[:2]
+    total_area = h * w
+    min_area = int(total_area * min_area_ratio)
+
+    print(f"[DEBUG] Image size: {w}x{h}, total_area={total_area}, min_area={min_area}")
+
     masks = mask_generator.generate(image_rgb)
 
-    return masks
+    # Filter masks by area
+    filtered_masks = [m for m in masks if m.get("area", 0) >= min_area]
+
+    print(f"[DEBUG] Kept {len(filtered_masks)} / {len(masks)} masks")
+
+    return filtered_masks
